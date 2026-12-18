@@ -1,0 +1,110 @@
+name: Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["master", "release/**"]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  checks: write
+
+jobs:
+
+  build:
+    name: "build-${{ matrix.os }}-jdk${{ matrix.jdk }}-jvm${{ matrix.jvm }}"
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        jdk: [11]
+        jvm: [11, 17]
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+
+    env:
+      SEGMENT_DOWNLOAD_TIMEOUT_MINS: 10
+
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # full history needed by the license plugin
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: maven-${{ matrix.os }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            maven-${{ matrix.os }}
+            maven
+
+      - name: "Setup JVM ${{ matrix.jvm }}"
+        uses: actions/setup-java@v6
+        with:
+          distribution: "zulu"
+          java-version: ${{ matrix.jvm }}
+
+      # build JDK set up last so Maven itself runs on it
+      - name: "Setup JDK ${{ matrix.jdk }}"
+        uses: actions/setup-java@v6
+        with:
+          distribution: "zulu"
+          java-version: ${{ matrix.jdk }}
+
+      # terracotta-parent picks the build and test JDKs from zulu toolchains
+      - name: Configure Java toolchains
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.m2"
+          {
+            echo '<toolchains>'
+            for version in $(printf '%s\n' ${{ matrix.jdk }} ${{ matrix.jvm }} | sort -u); do
+              home_var="JAVA_HOME_${version}_X64"
+              jdk_home="${!home_var}"
+              if [ -n "$jdk_home" ]; then
+                echo '  <toolchain>'
+                echo '    <type>jdk</type>'
+                echo '    <provides>'
+                echo "      <version>${version}</version>"
+                echo '      <vendor>zulu</vendor>'
+                echo '    </provides>'
+                echo '    <configuration>'
+                echo "      <jdkHome>${jdk_home}</jdkHome>"
+                echo '    </configuration>'
+                echo '  </toolchain>'
+              fi
+            done
+            echo '</toolchains>'
+          } > "$HOME/.m2/toolchains.xml"
+          cat "$HOME/.m2/toolchains.xml"
+
+      - name: Build with Maven
+        shell: bash
+        run: ./mvnw -B -Djava.test.version=${{ matrix.jvm }} clean verify
+
+      - name: Upload Test Results
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: "junit-build-${{ matrix.os }}-jdk${{ matrix.jdk }}-jvm${{ matrix.jvm }}"
+          retention-days: 5
+          path: |
+            **/target/surefire-reports/
+            **/target/failsafe-reports/
+
+      - name: Publish Test Report
+        if: always()
+        uses: mikepenz/action-junit-report@v6
+        env:
+          NODE_OPTIONS: "--max_old_space_size=4096"
+        with:
+          report_paths: "**/target/surefire-reports/TEST-*.xml"
